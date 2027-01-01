@@ -23,6 +23,7 @@ import android.os.IBinder
 import android.os.Looper
 import androidx.core.app.NotificationCompat
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 class KoReaderBridgeService : Service() {
 
@@ -30,6 +31,9 @@ class KoReaderBridgeService : Service() {
     private val httpExecutor = Executors.newSingleThreadExecutor()
     private val parser = BleProtocol.FrameParser()
     private val directScanner = BleProtocol.DirectCommandScanner()
+    private val scanning = AtomicBoolean(false)
+    @Volatile
+    private var lastAutoScanMs: Long = 0L
 
     private var gatt: BluetoothGatt? = null
     private var targetAddress: String = ""
@@ -366,11 +370,7 @@ class KoReaderBridgeService : Service() {
 
     private fun dispatchAction(isLight: Boolean, isNext: Boolean, source: String) {
         val cfg = AppPrefs.load(this)
-        val url = when {
-            isLight -> cfg.lightUrl()
-            isNext -> cfg.nextUrl()
-            else -> cfg.prevUrl()
-        }
+        val url = urlFor(cfg, isLight, isNext)
         val label = when {
             isLight -> "Đèn nền (Toggle)"
             isNext -> "Trang sau (+1)"
@@ -378,12 +378,50 @@ class KoReaderBridgeService : Service() {
         }
         httpExecutor.execute {
             val res = KoReaderClient.sendGet(url)
+            if (!res.ok && res.code == -1) {
+                val now = System.currentTimeMillis()
+                if (now - lastAutoScanMs >= AUTO_SCAN_COOLDOWN_MS && scanning.compareAndSet(false, true)) {
+                    lastAutoScanMs = now
+                    try {
+                        BridgeState.log("Không tới được ${cfg.host}:${cfg.port}, đang tự dò IP mới...")
+                        val scan = KoReaderDiscovery.discover(
+                            context = this,
+                            port = cfg.port,
+                            excludeIp = cfg.host,
+                            stopAtFirstStrong = true,
+                        )
+                        val match = scan.found.firstOrNull()
+                        if (match != null) {
+                            AppPrefs.saveServer(this, match.ip, cfg.port, cfg.nextPath, cfg.prevPath, cfg.lightPath)
+                            BridgeState.setDiscoveredHost(match.ip)
+                            BridgeState.log("Tự tìm thấy KOReader: ${match.ip}:${cfg.port}")
+                            val updatedCfg = AppPrefs.load(this)
+                            val retryUrl = urlFor(updatedCfg, isLight, isNext)
+                            val retryRes = KoReaderClient.sendGet(retryUrl)
+                            BridgeState.recordHttp(retryRes)
+                            BridgeState.log("[$source-retry] $label → ${retryRes.message} ($retryUrl)")
+                            return@execute
+                        } else {
+                            BridgeState.log(scan.error ?: "Không tìm thấy KOReader trên cổng ${cfg.port}")
+                        }
+                    } finally {
+                        scanning.set(false)
+                    }
+                }
+            }
             BridgeState.recordHttp(res)
             BridgeState.log("[$source] $label → ${res.message} ($url)")
         }
     }
 
+    private fun urlFor(cfg: KoReaderConfig, isLight: Boolean, isNext: Boolean): String = when {
+        isLight -> cfg.lightUrl()
+        isNext -> cfg.nextUrl()
+        else -> cfg.prevUrl()
+    }
+
     companion object {
+        private const val AUTO_SCAN_COOLDOWN_MS = 15_000L
         private const val CHANNEL_ID = "fit3_koreader_channel"
         private const val NOTIF_ID = 1001
         const val ACTION_START = "dev.fit3.koreader.START"

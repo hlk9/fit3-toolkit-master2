@@ -42,6 +42,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -90,6 +91,17 @@ private fun KoReaderBridgeApp() {
     var lightPath by remember { mutableStateOf(initialCfg.lightPath) }
     var showAdvanced by remember { mutableStateOf(false) }
     var saveMessage by remember { mutableStateOf<String?>(null) }
+    var isScanning by remember { mutableStateOf(false) }
+    var scanStatus by remember { mutableStateOf<String?>(null) }
+    var discoveredHosts by remember { mutableStateOf<List<KoReaderDiscovery.FoundHost>>(emptyList()) }
+
+    LaunchedEffect(ui.discoveredHost) {
+        val found = ui.discoveredHost
+        if (!found.isNullOrBlank() && found != host) {
+            host = found
+            saveMessage = "Tự cập nhật IP: $found"
+        }
+    }
 
     var selectedAddress by remember { mutableStateOf(initialCfg.deviceAddress) }
     var selectedName by remember { mutableStateOf(initialCfg.deviceName) }
@@ -212,6 +224,64 @@ private fun KoReaderBridgeApp() {
             val res = withContext(Dispatchers.IO) { KoReaderClient.sendGet(url) }
             BridgeState.recordHttp(res)
             BridgeState.log("[Test] $label → ${res.message} ($url)")
+        }
+    }
+
+    fun applyDiscoveredHost(ip: String, port: Int) {
+        host = ip
+        portText = port.toString()
+        AppPrefs.saveServer(context, ip, port, nextPath, prevPath, lightPath)
+        BridgeState.setDiscoveredHost(ip)
+        saveMessage = "Đã lưu: http://$ip:$port"
+        scanStatus = null
+        discoveredHosts = emptyList()
+        BridgeState.log("Chọn KOReader: http://$ip:$port")
+    }
+
+    fun scanForKoReader() {
+        if (isScanning) return
+        val parsedPort = portText.trim().toIntOrNull()
+        if (parsedPort == null || parsedPort !in 1..65535) {
+            saveMessage = "Cổng phải nằm trong khoảng 1..65535."
+            return
+        }
+        isScanning = true
+        discoveredHosts = emptyList()
+        saveMessage = null
+        scanStatus = "Đang dò dải mạng nội bộ..."
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                KoReaderDiscovery.discover(
+                    context = context,
+                    port = parsedPort,
+                    onProgress = { msg ->
+                        scope.launch { if (isScanning) scanStatus = msg }
+                    },
+                )
+            }
+            isScanning = false
+            when {
+                result.error != null -> {
+                    scanStatus = result.error
+                    BridgeState.log("Quét IP lỗi: ${result.error}")
+                }
+                result.found.isEmpty() -> {
+                    val nets = result.subnetsScanned.joinToString(", ")
+                    scanStatus = "Không thấy KOReader ở cổng $parsedPort ($nets)."
+                    BridgeState.log("Quét $nets cổng $parsedPort: không thấy thiết bị.")
+                }
+                result.found.size == 1 -> {
+                    val h = result.found.first()
+                    applyDiscoveredHost(h.ip, h.port)
+                    val tag = if (h.verifiedStrong) "đã xác thực KOReader" else "khớp /koreader/"
+                    scanStatus = "Đã tìm thấy ${h.ip}:${h.port} ($tag)."
+                }
+                else -> {
+                    discoveredHosts = result.found
+                    scanStatus = "Tìm thấy ${result.found.size} thiết bị, chọn IP đúng:"
+                    BridgeState.log("Quét thấy ${result.found.size} thiết bị trên cổng $parsedPort.")
+                }
+            }
         }
     }
 
@@ -412,15 +482,45 @@ private fun KoReaderBridgeApp() {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Button(onClick = { saveServerConfig() }) { Text("Lưu cài đặt") }
-                        if (saveMessage != null) {
-                            Text(
-                                text = saveMessage!!,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.primary,
-                            )
+                        Button(
+                            onClick = { saveServerConfig() },
+                            modifier = Modifier.weight(1f),
+                        ) { Text("Lưu cài đặt") }
+                        OutlinedButton(
+                            onClick = { scanForKoReader() },
+                            enabled = !isScanning,
+                            modifier = Modifier.weight(1f),
+                        ) { Text(if (isScanning) "Đang dò..." else "Tự tìm IP") }
+                    }
+                    if (saveMessage != null) {
+                        Text(
+                            text = saveMessage!!,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                    if (scanStatus != null) {
+                        Text(
+                            text = scanStatus!!,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    if (discoveredHosts.isNotEmpty()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            discoveredHosts.forEach { found ->
+                                OutlinedButton(
+                                    onClick = { applyDiscoveredHost(found.ip, found.port) },
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Text(
+                                        "${found.ip}:${found.port}" +
+                                            if (found.verifiedStrong) "  (KOReader)" else "  (?)"
+                                    )
+                                }
+                            }
                         }
                     }
                 }

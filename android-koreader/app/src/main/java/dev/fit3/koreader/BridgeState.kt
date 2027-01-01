@@ -21,6 +21,7 @@ data class UiBridgeState(
     val lastHttpResult: String = "—",
     val okCount: Int = 0,
     val failCount: Int = 0,
+    val discoveredHost: String? = null,
     val logs: List<String> = emptyList(),
 )
 
@@ -71,6 +72,10 @@ object BridgeState {
                 failCount = if (res.ok) s.failCount else s.failCount + 1,
             )
         }
+    }
+
+    fun setDiscoveredHost(host: String) {
+        _state.update { it.copy(discoveredHost = host) }
     }
 
     fun clearLogs() {
