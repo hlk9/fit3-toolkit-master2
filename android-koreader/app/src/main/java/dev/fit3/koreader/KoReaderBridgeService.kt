@@ -29,6 +29,7 @@ class KoReaderBridgeService : Service() {
     private val handler = Handler(Looper.getMainLooper())
     private val httpExecutor = Executors.newSingleThreadExecutor()
     private val parser = BleProtocol.FrameParser()
+    private val directScanner = BleProtocol.DirectCommandScanner()
 
     private var gatt: BluetoothGatt? = null
     private var targetAddress: String = ""
@@ -87,6 +88,7 @@ class KoReaderBridgeService : Service() {
         handler.removeCallbacks(reconnectRunnable)
         closeGatt()
         parser.reset()
+        directScanner.reset()
         BridgeState.setServiceRunning(false)
         BridgeState.setBleStatus("Đã dừng", false)
         BridgeState.log("Đã dừng dịch vụ")
@@ -139,6 +141,7 @@ class KoReaderBridgeService : Service() {
     private fun connectToWatch(address: String) {
         closeGatt()
         parser.reset()
+        directScanner.reset()
         val adapter: BluetoothAdapter? = getSystemService(BluetoothManager::class.java)?.adapter
         if (adapter == null || !adapter.isEnabled) {
             BridgeState.setBleStatus("Bluetooth đang tắt", false)
@@ -239,6 +242,12 @@ class KoReaderBridgeService : Service() {
                 return
             }
             try {
+                val props = notifyChar.properties
+                val hasNotify = (props and BluetoothGattCharacteristic.PROPERTY_NOTIFY) != 0
+                val hasIndicate = (props and BluetoothGattCharacteristic.PROPERTY_INDICATE) != 0
+                val descs = notifyChar.descriptors.joinToString(",") { it.uuid.toString().take(8) }
+                BridgeState.log("Char props=0x${props.toString(16)} (N=$hasNotify,I=$hasIndicate) descs=[$descs]")
+
                 val ok = gatt.setCharacteristicNotification(notifyChar, true)
                 val cccd = notifyChar.getDescriptor(BleProtocol.CCCD_UUID)
                 if (!ok || cccd == null) {
@@ -248,7 +257,12 @@ class KoReaderBridgeService : Service() {
                     scheduleReconnect()
                     return
                 }
-                enableCccd(gatt, cccd)
+                val cccdValue = if (hasNotify || !hasIndicate) {
+                    BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                } else {
+                    BluetoothGattDescriptor.ENABLE_INDICATION_VALUE
+                }
+                enableCccd(gatt, cccd, cccdValue)
             } catch (e: SecurityException) {
                 BridgeState.log("Lỗi quyền khi đăng ký notify: ${e.message}")
             }
@@ -287,16 +301,16 @@ class KoReaderBridgeService : Service() {
     }
 
     @SuppressLint("MissingPermission")
-    private fun enableCccd(gatt: BluetoothGatt, cccd: BluetoothGattDescriptor) {
+    private fun enableCccd(gatt: BluetoothGatt, cccd: BluetoothGattDescriptor, value: ByteArray) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            val res = gatt.writeDescriptor(cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
+            val res = gatt.writeDescriptor(cccd, value)
             if (res != BluetoothGatt.GATT_SUCCESS) {
                 BridgeState.log("writeDescriptor(API33) trả về $res")
                 scheduleReconnect()
             }
         } else {
             @Suppress("DEPRECATION")
-            cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+            cccd.value = value
             @Suppress("DEPRECATION")
             val ok = gatt.writeDescriptor(cccd)
             if (!ok) {
@@ -307,15 +321,45 @@ class KoReaderBridgeService : Service() {
     }
 
     private fun handleNotifyBytes(chunk: ByteArray) {
-        val frames = parser.feed(chunk)
+        val hexShort = BleProtocol.toHex(chunk, 36)
+        BridgeState.recordRx("${chunk.size}B: $hexShort")
+        if (BridgeState.state.value.rawLogEnabled) {
+            BridgeState.log("RX(${chunk.size}B): $hexShort")
+        }
+
+        val now = System.currentTimeMillis()
+        val frames = parser.feed(chunk, now)
+        var matchedByFrame = false
         for (body in frames) {
-            val cmd = BleProtocol.extractReplyCommand(body) ?: continue
-            BridgeState.recordCommand(cmd)
-            when (cmd) {
-                BleProtocol.CMD_NEXT -> dispatchPageTurn(isNext = true, source = "Fit3")
-                BleProtocol.CMD_PREV -> dispatchPageTurn(isNext = false, source = "Fit3")
-                else -> BridgeState.log("Lệnh lạ từ Fit3: $cmd")
+            BridgeState.recordFrame()
+            val cmd = BleProtocol.extractReplyCommand(body)
+            if (cmd == null) {
+                if (BridgeState.state.value.rawLogEnabled) {
+                    BridgeState.log("Frame bỏ qua: ${BleProtocol.describeBody(body)}")
+                }
+                continue
             }
+            matchedByFrame = true
+            handleCommand(cmd, "Fit3")
+        }
+
+        if (matchedByFrame) {
+            directScanner.reset()
+        } else {
+            val fallbackCmds = directScanner.feed(chunk, now)
+            for (cmd in fallbackCmds) {
+                BridgeState.log("Fallback bắt được $cmd (frame parser lệch)")
+                handleCommand(cmd, "Fit3-raw")
+            }
+        }
+    }
+
+    private fun handleCommand(cmd: String, source: String) {
+        BridgeState.recordCommand(cmd)
+        when (cmd) {
+            BleProtocol.CMD_NEXT -> dispatchPageTurn(isNext = true, source = source)
+            BleProtocol.CMD_PREV -> dispatchPageTurn(isNext = false, source = source)
+            else -> BridgeState.log("Lệnh lạ từ Fit3: $cmd")
         }
     }
 

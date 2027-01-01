@@ -259,6 +259,12 @@ private fun KoReaderBridgeApp() {
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                    Text(
+                        text = "BLE RX: ${ui.rxCount}  |  Frame: ${ui.frameCount}  |  KR: ${ui.matchedCount}\nRX cuối: ${ui.lastRxHex}",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                     if (permissionError != null) {
                         Text(permissionError!!, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
                     }
@@ -457,12 +463,17 @@ private fun KoReaderBridgeApp() {
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.SemiBold,
                         )
-                        TextButton(onClick = { BridgeState.clearLogs() }) { Text("Xóa") }
+                        Row {
+                            TextButton(onClick = { BridgeState.setRawLogEnabled(!ui.rawLogEnabled) }) {
+                                Text(if (ui.rawLogEnabled) "Log thô: BẬT" else "Log thô: TẮT")
+                            }
+                            TextButton(onClick = { BridgeState.clearLogs() }) { Text("Xóa") }
+                        }
                     }
                     if (ui.logs.isEmpty()) {
                         Text("Chưa có sự kiện nào.", style = MaterialTheme.typography.bodySmall)
                     } else {
-                        ui.logs.take(15).forEach { line ->
+                        ui.logs.take(30).forEach { line ->
                             Text(
                                 text = line,
                                 style = MaterialTheme.typography.bodySmall,

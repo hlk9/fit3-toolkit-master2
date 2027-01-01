@@ -71,4 +71,16 @@ class BleProtocolTest {
         assertNull(BleProtocol.extractReplyCommand(bodies[0]))
         assertNull(BleProtocol.extractReplyCommand(bodies[1]))
     }
+
+    @Test
+    fun directScannerMatchesSplitAndWrappedCommand() {
+        val scanner = BleProtocol.DirectCommandScanner()
+        val raw = byteArrayOf(0x99.toByte(), 0x88.toByte()) +
+            buildReplyFrame(BleProtocol.KR_SEQ_ID, BleProtocol.CMD_PREV) +
+            byteArrayOf(0x77)
+        val first = raw.copyOfRange(0, 12)
+        val second = raw.copyOfRange(12, raw.size)
+        assertEquals(emptyList<String>(), scanner.feed(first, nowMs = 1000L))
+        assertEquals(listOf(BleProtocol.CMD_PREV), scanner.feed(second, nowMs = 1050L))
+    }
 }

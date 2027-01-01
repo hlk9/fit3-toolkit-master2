@@ -12,6 +12,11 @@ data class UiBridgeState(
     val serviceRunning: Boolean = false,
     val bleStatus: String = "Chưa kết nối",
     val bleConnected: Boolean = false,
+    val rxCount: Int = 0,
+    val frameCount: Int = 0,
+    val matchedCount: Int = 0,
+    val lastRxHex: String = "—",
+    val rawLogEnabled: Boolean = true,
     val lastCommand: String = "—",
     val lastHttpResult: String = "—",
     val okCount: Int = 0,
@@ -20,7 +25,7 @@ data class UiBridgeState(
 )
 
 object BridgeState {
-    private const val MAX_LOGS = 50
+    private const val MAX_LOGS = 80
     private val _state = MutableStateFlow(UiBridgeState())
     val state: StateFlow<UiBridgeState> = _state.asStateFlow()
 
@@ -42,8 +47,20 @@ object BridgeState {
         _state.update { it.copy(bleStatus = status, bleConnected = connected) }
     }
 
+    fun setRawLogEnabled(enabled: Boolean) {
+        _state.update { it.copy(rawLogEnabled = enabled) }
+    }
+
+    fun recordRx(hex: String) {
+        _state.update { it.copy(rxCount = it.rxCount + 1, lastRxHex = hex) }
+    }
+
+    fun recordFrame() {
+        _state.update { it.copy(frameCount = it.frameCount + 1) }
+    }
+
     fun recordCommand(cmd: String) {
-        _state.update { it.copy(lastCommand = cmd) }
+        _state.update { it.copy(lastCommand = cmd, matchedCount = it.matchedCount + 1) }
     }
 
     fun recordHttp(res: KoReaderClient.Response) {

@@ -35,6 +35,46 @@ object BleProtocol {
     private const val MAX_BUFFER_LEN = 4096
     private const val IDLE_RESET_MS = 1500L
 
+    private val SIGNATURE_PREFIX = byteArrayOf(
+        0x8A.toByte(), 0x02, 0x01,
+        (KR_SEQ_ID and 0xFF).toByte(),
+        ((KR_SEQ_ID ushr 8) and 0xFF).toByte(),
+        ((KR_SEQ_ID ushr 16) and 0xFF).toByte(),
+        ((KR_SEQ_ID ushr 24) and 0xFF).toByte(),
+        0x0A,
+    )
+
+    private val DIRECT_NEXT = SIGNATURE_PREFIX + byteArrayOf(CMD_NEXT.length.toByte()) + CMD_NEXT.toByteArray(StandardCharsets.UTF_8)
+    private val DIRECT_PREV = SIGNATURE_PREFIX + byteArrayOf(CMD_PREV.length.toByte()) + CMD_PREV.toByteArray(StandardCharsets.UTF_8)
+
+    fun toHex(data: ByteArray, maxBytes: Int = 40): String {
+        if (data.isEmpty()) return ""
+        val n = data.size.coerceAtMost(maxBytes)
+        val sb = StringBuilder(n * 3)
+        for (i in 0 until n) {
+            if (i > 0) sb.append(' ')
+            val v = data[i].toInt() and 0xFF
+            sb.append("0123456789ABCDEF"[v ushr 4])
+            sb.append("0123456789ABCDEF"[v and 0x0F])
+        }
+        if (data.size > maxBytes) sb.append(" ...")
+        return sb.toString()
+    }
+
+    /** Short diagnostic summary of a parsed frame body. */
+    fun describeBody(body: ByteArray): String {
+        if (body.isEmpty()) return "empty"
+        val flags = body[0].toInt() and 0xFF
+        val isCtrl = (flags and 0xC0) != 0
+        val kind = (flags ushr 1) and 0x03
+        val svc = if (!isCtrl && (kind == 0 || kind == 1) && body.size >= 4) {
+            "${body[2].toInt() and 0xFF}/${body[3].toInt() and 0xFF}"
+        } else {
+            "-"
+        }
+        return "len=${body.size} f=0x${flags.toString(16)} k=$kind svc=$svc hex=${toHex(body, 20)}"
+    }
+
     /** CRC-16/ARC: reflected polynomial 0xA001, initial value 0x0000. */
     fun crc16Arc(data: ByteArray, offset: Int = 0, length: Int = data.size - offset): Int {
         var crc = 0
@@ -79,6 +119,69 @@ object BleProtocol {
         val textLen = body[msgOff + 8].toInt() and 0xFF
         if (body.size < msgOff + 9 + textLen) return null
         return String(body, msgOff + 9, textLen, StandardCharsets.UTF_8)
+    }
+
+    /**
+     * Fallback scanner for the exact 16-byte service-7 reply signature in a raw BLE byte stream.
+     * Used only when frame-level parsing misses (e.g., unexpected prefix or CRC variant), so we
+     * both still work and can log the exact raw frame.
+     */
+    class DirectCommandScanner {
+        private var buf = ByteArray(0)
+        private var lastFeedMs = 0L
+
+        @Synchronized
+        fun reset() {
+            buf = ByteArray(0)
+            lastFeedMs = 0L
+        }
+
+        @Synchronized
+        fun feed(chunk: ByteArray, nowMs: Long = System.currentTimeMillis()): List<String> {
+            if (chunk.isEmpty()) return emptyList()
+            if (buf.isNotEmpty() && lastFeedMs > 0L && nowMs - lastFeedMs > IDLE_RESET_MS) {
+                buf = ByteArray(0)
+            }
+            lastFeedMs = nowMs
+
+            buf = concat(buf, chunk)
+            if (buf.size > 512) {
+                buf = buf.copyOfRange(buf.size - 512, buf.size)
+            }
+
+            val found = ArrayList<String>()
+            var pos = 0
+            while (pos <= buf.size - DIRECT_NEXT.size) {
+                val cmd = when {
+                    matchesAt(buf, pos, DIRECT_NEXT) -> CMD_NEXT
+                    matchesAt(buf, pos, DIRECT_PREV) -> CMD_PREV
+                    else -> null
+                }
+                if (cmd != null) {
+                    found.add(cmd)
+                    pos += DIRECT_NEXT.size
+                } else {
+                    pos += 1
+                }
+            }
+            // Keep tail bytes so a command split across two BLE notifications can still match.
+            val keep = (DIRECT_NEXT.size - 1).coerceAtMost(buf.size)
+            buf = if (pos > 0) {
+                val start = pos.coerceAtLeast(buf.size - keep)
+                if (start >= buf.size) ByteArray(0) else buf.copyOfRange(start, buf.size)
+            } else {
+                buf
+            }
+            return found
+        }
+
+        private fun matchesAt(hay: ByteArray, offset: Int, needle: ByteArray): Boolean {
+            if (offset + needle.size > hay.size) return false
+            for (i in needle.indices) {
+                if (hay[offset + i] != needle[i]) return false
+            }
+            return true
+        }
     }
 
     /**
@@ -162,13 +265,13 @@ object BleProtocol {
 
         private fun be16(data: ByteArray, offset: Int): Int =
             ((data[offset].toInt() and 0xFF) shl 8) or (data[offset + 1].toInt() and 0xFF)
+    }
 
-        private fun concat(a: ByteArray, b: ByteArray): ByteArray {
-            if (a.isEmpty()) return b.copyOf()
-            val out = ByteArray(a.size + b.size)
-            System.arraycopy(a, 0, out, 0, a.size)
-            System.arraycopy(b, 0, out, a.size, b.size)
-            return out
-        }
+    private fun concat(a: ByteArray, b: ByteArray): ByteArray {
+        if (a.isEmpty()) return b.copyOf()
+        val out = ByteArray(a.size + b.size)
+        System.arraycopy(a, 0, out, 0, a.size)
+        System.arraycopy(b, 0, out, a.size, b.size)
+        return out
     }
 }
