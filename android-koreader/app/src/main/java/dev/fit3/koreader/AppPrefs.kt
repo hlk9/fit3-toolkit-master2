@@ -7,6 +7,7 @@ data class KoReaderConfig(
     val port: Int = DEFAULT_PORT,
     val nextPath: String = DEFAULT_NEXT_PATH,
     val prevPath: String = DEFAULT_PREV_PATH,
+    val lightPath: String = DEFAULT_LIGHT_PATH,
     val deviceAddress: String = "",
     val deviceName: String = "",
 ) {
@@ -18,12 +19,14 @@ data class KoReaderConfig(
 
     fun nextUrl(): String = buildUrl(nextPath)
     fun prevUrl(): String = buildUrl(prevPath)
+    fun lightUrl(): String = buildUrl(lightPath)
 
     companion object {
         const val DEFAULT_HOST = "192.168.0.114"
         const val DEFAULT_PORT = 8080
         const val DEFAULT_NEXT_PATH = "/koreader/event/GotoViewRel/1"
         const val DEFAULT_PREV_PATH = "/koreader/event/GotoViewRel/-1"
+        const val DEFAULT_LIGHT_PATH = "/koreader/event/ToggleFrontlight"
 
         fun normalizeHost(raw: String): String =
             raw.trim()
@@ -39,6 +42,7 @@ object AppPrefs {
     private const val KEY_PORT = "port"
     private const val KEY_NEXT_PATH = "next_path"
     private const val KEY_PREV_PATH = "prev_path"
+    private const val KEY_LIGHT_PATH = "light_path"
     private const val KEY_DEVICE_ADDR = "device_address"
     private const val KEY_DEVICE_NAME = "device_name"
 
@@ -51,6 +55,8 @@ object AppPrefs {
                 ?: KoReaderConfig.DEFAULT_NEXT_PATH,
             prevPath = sp.getString(KEY_PREV_PATH, KoReaderConfig.DEFAULT_PREV_PATH)
                 ?: KoReaderConfig.DEFAULT_PREV_PATH,
+            lightPath = sp.getString(KEY_LIGHT_PATH, KoReaderConfig.DEFAULT_LIGHT_PATH)
+                ?: KoReaderConfig.DEFAULT_LIGHT_PATH,
             deviceAddress = sp.getString(KEY_DEVICE_ADDR, "") ?: "",
             deviceName = sp.getString(KEY_DEVICE_NAME, "") ?: "",
         )
@@ -62,15 +68,18 @@ object AppPrefs {
         port: Int,
         nextPath: String = KoReaderConfig.DEFAULT_NEXT_PATH,
         prevPath: String = KoReaderConfig.DEFAULT_PREV_PATH,
+        lightPath: String = KoReaderConfig.DEFAULT_LIGHT_PATH,
     ) {
         val cleanHost = KoReaderConfig.normalizeHost(host)
         val cleanNext = nextPath.trim().ifEmpty { KoReaderConfig.DEFAULT_NEXT_PATH }
         val cleanPrev = prevPath.trim().ifEmpty { KoReaderConfig.DEFAULT_PREV_PATH }
+        val cleanLight = lightPath.trim().ifEmpty { KoReaderConfig.DEFAULT_LIGHT_PATH }
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
             .putString(KEY_HOST, cleanHost)
             .putInt(KEY_PORT, port)
             .putString(KEY_NEXT_PATH, if (cleanNext.startsWith("/")) cleanNext else "/$cleanNext")
             .putString(KEY_PREV_PATH, if (cleanPrev.startsWith("/")) cleanPrev else "/$cleanPrev")
+            .putString(KEY_LIGHT_PATH, if (cleanLight.startsWith("/")) cleanLight else "/$cleanLight")
             .apply()
     }
 

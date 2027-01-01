@@ -87,6 +87,7 @@ private fun KoReaderBridgeApp() {
     var portText by remember { mutableStateOf(initialCfg.port.toString()) }
     var nextPath by remember { mutableStateOf(initialCfg.nextPath) }
     var prevPath by remember { mutableStateOf(initialCfg.prevPath) }
+    var lightPath by remember { mutableStateOf(initialCfg.lightPath) }
     var showAdvanced by remember { mutableStateOf(false) }
     var saveMessage by remember { mutableStateOf<String?>(null) }
 
@@ -194,19 +195,19 @@ private fun KoReaderBridgeApp() {
         }
         host = cleanHost
         portText = parsedPort.toString()
-        AppPrefs.saveServer(context, cleanHost, parsedPort, nextPath, prevPath)
+        AppPrefs.saveServer(context, cleanHost, parsedPort, nextPath, prevPath, lightPath)
         val saved = AppPrefs.load(context)
         nextPath = saved.nextPath
         prevPath = saved.prevPath
+        lightPath = saved.lightPath
         saveMessage = "Đã lưu: http://${saved.host}:${saved.port}"
         BridgeState.log("Đã lưu KOReader server: ${saved.host}:${saved.port}")
         return saved
     }
 
-    fun testHttp(isNext: Boolean) {
+    fun testAction(urlSelector: (KoReaderConfig) -> String, label: String) {
         val cfg = saveServerConfig() ?: return
-        val url = if (isNext) cfg.nextUrl() else cfg.prevUrl()
-        val label = if (isNext) "Trang sau (+1)" else "Trang trước (-1)"
+        val url = urlSelector(cfg)
         scope.launch {
             val res = withContext(Dispatchers.IO) { KoReaderClient.sendGet(url) }
             BridgeState.recordHttp(res)
@@ -220,6 +221,7 @@ private fun KoReaderBridgeApp() {
         port = previewPort,
         nextPath = nextPath.ifBlank { KoReaderConfig.DEFAULT_NEXT_PATH },
         prevPath = prevPath.ifBlank { KoReaderConfig.DEFAULT_PREV_PATH },
+        lightPath = lightPath.ifBlank { KoReaderConfig.DEFAULT_LIGHT_PATH },
     )
 
     Scaffold(
@@ -391,10 +393,17 @@ private fun KoReaderBridgeApp() {
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth(),
                         )
+                        OutlinedTextField(
+                            value = lightPath,
+                            onValueChange = { lightPath = it; saveMessage = null },
+                            label = { Text("Path đèn nền (Toggle)") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
                     }
 
                     Text(
-                        text = "Next: ${previewCfg.nextUrl()}\nPrev: ${previewCfg.prevUrl()}",
+                        text = "Next: ${previewCfg.nextUrl()}\nPrev: ${previewCfg.prevUrl()}\nLight: ${previewCfg.lightUrl()}",
                         style = MaterialTheme.typography.bodySmall,
                         fontFamily = FontFamily.Monospace,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -427,17 +436,23 @@ private fun KoReaderBridgeApp() {
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedButton(
-                            onClick = { testHttp(isNext = false) },
+                            onClick = { testAction({ it.prevUrl() }, "Trang trước (-1)") },
                             modifier = Modifier.weight(1f),
                         ) {
                             Text("← Lùi (-1)")
                         }
                         Button(
-                            onClick = { testHttp(isNext = true) },
+                            onClick = { testAction({ it.nextUrl() }, "Trang sau (+1)") },
                             modifier = Modifier.weight(1f),
                         ) {
                             Text("Tiếp (+1) →")
                         }
+                    }
+                    OutlinedButton(
+                        onClick = { testAction({ it.lightUrl() }, "Đèn nền (Toggle)") },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Bật / Tắt đèn nền (Frontlight)")
                     }
                     Text(
                         text = "Lệnh gần nhất: ${ui.lastCommand}   |   HTTP: ${ui.lastHttpResult}\nThành công: ${ui.okCount}   |   Lỗi: ${ui.failCount}",

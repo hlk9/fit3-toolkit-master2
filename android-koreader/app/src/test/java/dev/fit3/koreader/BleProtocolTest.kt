@@ -83,4 +83,15 @@ class BleProtocolTest {
         assertEquals(emptyList<String>(), scanner.feed(first, nowMs = 1000L))
         assertEquals(listOf(BleProtocol.CMD_PREV), scanner.feed(second, nowMs = 1050L))
     }
+
+    @Test
+    fun parsesAndScansFrontlightToggle() {
+        val frame = buildReplyFrame(BleProtocol.KR_SEQ_ID, BleProtocol.CMD_LIGHT)
+        val bodies = BleProtocol.FrameParser().feed(frame)
+        assertEquals(1, bodies.size)
+        assertEquals(BleProtocol.CMD_LIGHT, BleProtocol.extractReplyCommand(bodies[0]))
+
+        val scanner = BleProtocol.DirectCommandScanner()
+        assertEquals(listOf(BleProtocol.CMD_LIGHT), scanner.feed(frame, nowMs = 2000L))
+    }
 }

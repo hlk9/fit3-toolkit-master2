@@ -30,6 +30,7 @@ object BleProtocol {
 
     const val CMD_NEXT = "KR:NEXT"
     const val CMD_PREV = "KR:PREV"
+    const val CMD_LIGHT = "KR:FL"
 
     private const val MAX_BODY_LEN = 2048
     private const val MAX_BUFFER_LEN = 4096
@@ -46,6 +47,14 @@ object BleProtocol {
 
     private val DIRECT_NEXT = SIGNATURE_PREFIX + byteArrayOf(CMD_NEXT.length.toByte()) + CMD_NEXT.toByteArray(StandardCharsets.UTF_8)
     private val DIRECT_PREV = SIGNATURE_PREFIX + byteArrayOf(CMD_PREV.length.toByte()) + CMD_PREV.toByteArray(StandardCharsets.UTF_8)
+    private val DIRECT_LIGHT = SIGNATURE_PREFIX + byteArrayOf(CMD_LIGHT.length.toByte()) + CMD_LIGHT.toByteArray(StandardCharsets.UTF_8)
+    private val DIRECT_PATTERNS = listOf(
+        CMD_NEXT to DIRECT_NEXT,
+        CMD_PREV to DIRECT_PREV,
+        CMD_LIGHT to DIRECT_LIGHT,
+    )
+    private val MIN_DIRECT_LEN = DIRECT_PATTERNS.minOf { it.second.size }
+    private val MAX_DIRECT_LEN = DIRECT_PATTERNS.maxOf { it.second.size }
 
     fun toHex(data: ByteArray, maxBytes: Int = 40): String {
         if (data.isEmpty()) return ""
@@ -151,21 +160,19 @@ object BleProtocol {
 
             val found = ArrayList<String>()
             var pos = 0
-            while (pos <= buf.size - DIRECT_NEXT.size) {
-                val cmd = when {
-                    matchesAt(buf, pos, DIRECT_NEXT) -> CMD_NEXT
-                    matchesAt(buf, pos, DIRECT_PREV) -> CMD_PREV
-                    else -> null
+            while (pos <= buf.size - MIN_DIRECT_LEN) {
+                var matchedLen = 0
+                for ((cmd, pattern) in DIRECT_PATTERNS) {
+                    if (matchesAt(buf, pos, pattern)) {
+                        found.add(cmd)
+                        matchedLen = pattern.size
+                        break
+                    }
                 }
-                if (cmd != null) {
-                    found.add(cmd)
-                    pos += DIRECT_NEXT.size
-                } else {
-                    pos += 1
-                }
+                pos += if (matchedLen > 0) matchedLen else 1
             }
             // Keep tail bytes so a command split across two BLE notifications can still match.
-            val keep = (DIRECT_NEXT.size - 1).coerceAtMost(buf.size)
+            val keep = (MAX_DIRECT_LEN - 1).coerceAtMost(buf.size)
             buf = if (pos > 0) {
                 val start = pos.coerceAtLeast(buf.size - keep)
                 if (start >= buf.size) ByteArray(0) else buf.copyOfRange(start, buf.size)

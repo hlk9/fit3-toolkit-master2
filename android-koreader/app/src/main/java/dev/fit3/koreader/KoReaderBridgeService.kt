@@ -357,16 +357,25 @@ class KoReaderBridgeService : Service() {
     private fun handleCommand(cmd: String, source: String) {
         BridgeState.recordCommand(cmd)
         when (cmd) {
-            BleProtocol.CMD_NEXT -> dispatchPageTurn(isNext = true, source = source)
-            BleProtocol.CMD_PREV -> dispatchPageTurn(isNext = false, source = source)
+            BleProtocol.CMD_NEXT -> dispatchAction(isLight = false, isNext = true, source = source)
+            BleProtocol.CMD_PREV -> dispatchAction(isLight = false, isNext = false, source = source)
+            BleProtocol.CMD_LIGHT -> dispatchAction(isLight = true, isNext = false, source = source)
             else -> BridgeState.log("Lệnh lạ từ Fit3: $cmd")
         }
     }
 
-    private fun dispatchPageTurn(isNext: Boolean, source: String) {
+    private fun dispatchAction(isLight: Boolean, isNext: Boolean, source: String) {
         val cfg = AppPrefs.load(this)
-        val url = if (isNext) cfg.nextUrl() else cfg.prevUrl()
-        val label = if (isNext) "Trang sau (+1)" else "Trang trước (-1)"
+        val url = when {
+            isLight -> cfg.lightUrl()
+            isNext -> cfg.nextUrl()
+            else -> cfg.prevUrl()
+        }
+        val label = when {
+            isLight -> "Đèn nền (Toggle)"
+            isNext -> "Trang sau (+1)"
+            else -> "Trang trước (-1)"
+        }
         httpExecutor.execute {
             val res = KoReaderClient.sendGet(url)
             BridgeState.recordHttp(res)
