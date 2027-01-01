@@ -345,11 +345,11 @@ static void *koreader_create(lv_obj_t *root) {
     kr_set_border_color(s->card, KR_C_BORDER);
     lv_obj_add_event_cb(s->card, kr_card_event, 0, s);
 
-    s->l_hint1 = kr_card_text(s->card, 18, FT_SMALL, KR_C_DIM, "Tap: Next | < Light");
+    s->l_hint1 = kr_card_text(s->card, 18, FT_SMALL, KR_C_DIM, "Tap: Next");
     s->l_action = kr_card_text(s->card, 68, FT_POINT, KR_C_TEXT, "READY");
     s->l_info = kr_card_text(s->card, 128, FT_SMALL, KR_C_DIM, "");
     s->l_link = kr_card_text(s->card, 160, FT_SMALL, KR_C_DIM, "");
-    s->l_hint2 = kr_card_text(s->card, 198, FT_SMALL, KR_C_DIM, "Hold 2s / ^v: Prev");
+    s->l_hint2 = kr_card_text(s->card, 198, FT_SMALL, KR_C_DIM, "Hold 2s: Prev");
     s->bar = mk_box(s->card, 20, 232, 0, 6, 3, KR_C_ON);
     lv_obj_clear_flag(s->bar, FL_CLICKABLE);
     lv_obj_add_flag(s->bar, FL_HIDDEN);
