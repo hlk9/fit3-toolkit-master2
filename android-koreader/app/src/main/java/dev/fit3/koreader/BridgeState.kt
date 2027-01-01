@@ -16,7 +16,7 @@ data class UiBridgeState(
     val frameCount: Int = 0,
     val matchedCount: Int = 0,
     val lastRxHex: String = "—",
-    val rawLogEnabled: Boolean = true,
+    val rawLogEnabled: Boolean = false,
     val lastCommand: String = "—",
     val lastHttpResult: String = "—",
     val okCount: Int = 0,
@@ -30,7 +30,14 @@ object BridgeState {
     private val _state = MutableStateFlow(UiBridgeState())
     val state: StateFlow<UiBridgeState> = _state.asStateFlow()
 
-    private fun stamp(): String = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
+    private val timeFormatter = object : ThreadLocal<SimpleDateFormat>() {
+        override fun initialValue(): SimpleDateFormat =
+            SimpleDateFormat("HH:mm:ss", Locale.getDefault())
+    }
+
+    private fun stamp(): String = (timeFormatter.get() ?: SimpleDateFormat("HH:mm:ss", Locale.getDefault())).format(Date())
+
+    fun hasUiObservers(): Boolean = _state.subscriptionCount.value > 0
 
     fun log(msg: String) {
         val line = "${stamp()}  $msg"

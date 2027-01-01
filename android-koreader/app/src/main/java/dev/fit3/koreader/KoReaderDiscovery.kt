@@ -150,6 +150,7 @@ object KoReaderDiscovery {
         port: Int,
         excludeIp: String = "",
         stopAtFirstStrong: Boolean = false,
+        isCancelled: (() -> Boolean)? = null,
         onProgress: ((String) -> Unit)? = null,
     ): ScanResult {
         if (port !in 1..65535) {
@@ -167,16 +168,23 @@ object KoReaderDiscovery {
 
         try {
             for (subnet in subnets) {
+                if (isCancelled?.invoke() == true) {
+                    return ScanResult(subnetLabels, found, error = "Đã hủy quét.")
+                }
                 onProgress?.invoke("Đang quét ${subnet.displayCidr}:$port...")
                 val candidates = if (excludeIp.isBlank()) subnet.hosts else subnet.hosts.filter { it != excludeIp }
                 val openIps = ArrayList<String>()
 
                 val tasks = candidates.map { ip ->
                     Callable<String?> {
+                        if (isCancelled?.invoke() == true) return@Callable null
                         if (isPortOpen(ip, port, TCP_CONNECT_TIMEOUT_MS)) ip else null
                     }
                 }
                 val futures = pool.invokeAll(tasks, 12, TimeUnit.SECONDS)
+                if (isCancelled?.invoke() == true) {
+                    return ScanResult(subnetLabels, found, error = "Đã hủy quét.")
+                }
                 for (f in futures) {
                     if (f.isDone && !f.isCancelled) {
                         val ip = try {
@@ -193,6 +201,9 @@ object KoReaderDiscovery {
                 }
 
                 for (ip in openIps) {
+                    if (isCancelled?.invoke() == true) {
+                        return ScanResult(subnetLabels, found, error = "Đã hủy quét.")
+                    }
                     val hit = probeKoReader(ip, port)
                     if (hit != null) {
                         found.add(hit)

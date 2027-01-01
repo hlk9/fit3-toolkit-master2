@@ -34,6 +34,7 @@ object BleProtocol {
 
     private const val MAX_BODY_LEN = 2048
     private const val MAX_BUFFER_LEN = 4096
+    private const val DIRECT_BUF_CAP = 512
     private const val IDLE_RESET_MS = 1500L
 
     private val SIGNATURE_PREFIX = byteArrayOf(
@@ -131,39 +132,55 @@ object BleProtocol {
     }
 
     /**
-     * Fallback scanner for the exact 16-byte service-7 reply signature in a raw BLE byte stream.
-     * Used only when frame-level parsing misses (e.g., unexpected prefix or CRC variant), so we
-     * both still work and can log the exact raw frame.
+     * Low-allocation fallback scanner for the exact service-7 reply signature in a raw BLE stream.
+     * Uses a reusable buffer and only retains enough trailing bytes to catch split notifications.
      */
     class DirectCommandScanner {
-        private var buf = ByteArray(0)
+        private val buf = ByteArray(DIRECT_BUF_CAP)
+        private var bufLen = 0
         private var lastFeedMs = 0L
 
         @Synchronized
         fun reset() {
-            buf = ByteArray(0)
+            bufLen = 0
             lastFeedMs = 0L
         }
 
         @Synchronized
         fun feed(chunk: ByteArray, nowMs: Long = System.currentTimeMillis()): List<String> {
             if (chunk.isEmpty()) return emptyList()
-            if (buf.isNotEmpty() && lastFeedMs > 0L && nowMs - lastFeedMs > IDLE_RESET_MS) {
-                buf = ByteArray(0)
+            if (bufLen > 0 && lastFeedMs > 0L && nowMs - lastFeedMs > IDLE_RESET_MS) {
+                bufLen = 0
             }
             lastFeedMs = nowMs
 
-            buf = concat(buf, chunk)
-            if (buf.size > 512) {
-                buf = buf.copyOfRange(buf.size - 512, buf.size)
+            // Zero-copy fast path when no pending tail is buffered.
+            val data: ByteArray
+            val totalLen: Int
+            if (bufLen == 0) {
+                data = chunk
+                totalLen = chunk.size
+            } else {
+                totalLen = appendToFixedBuffer(buf, bufLen, chunk)
+                data = buf
             }
 
-            val found = ArrayList<String>()
+            if (totalLen < MIN_DIRECT_LEN) {
+                if (data === chunk) {
+                    bufLen = appendToFixedBuffer(buf, 0, chunk)
+                } else {
+                    bufLen = totalLen
+                }
+                return emptyList()
+            }
+
+            var found: ArrayList<String>? = null
             var pos = 0
-            while (pos <= buf.size - MIN_DIRECT_LEN) {
+            while (pos <= totalLen - MIN_DIRECT_LEN) {
                 var matchedLen = 0
                 for ((cmd, pattern) in DIRECT_PATTERNS) {
-                    if (matchesAt(buf, pos, pattern)) {
+                    if (matchesAt(data, totalLen, pos, pattern)) {
+                        if (found == null) found = ArrayList(2)
                         found.add(cmd)
                         matchedLen = pattern.size
                         break
@@ -171,19 +188,20 @@ object BleProtocol {
                 }
                 pos += if (matchedLen > 0) matchedLen else 1
             }
-            // Keep tail bytes so a command split across two BLE notifications can still match.
-            val keep = (MAX_DIRECT_LEN - 1).coerceAtMost(buf.size)
-            buf = if (pos > 0) {
-                val start = pos.coerceAtLeast(buf.size - keep)
-                if (start >= buf.size) ByteArray(0) else buf.copyOfRange(start, buf.size)
-            } else {
-                buf
+
+            // Keep only tail bytes needed to detect a command split across two notifications.
+            val keep = (MAX_DIRECT_LEN - 1).coerceAtMost(totalLen)
+            val tailStart = pos.coerceAtLeast(totalLen - keep)
+            val newLen = totalLen - tailStart
+            if (newLen > 0) {
+                System.arraycopy(data, tailStart, buf, 0, newLen)
             }
-            return found
+            bufLen = newLen
+            return found ?: emptyList()
         }
 
-        private fun matchesAt(hay: ByteArray, offset: Int, needle: ByteArray): Boolean {
-            if (offset + needle.size > hay.size) return false
+        private fun matchesAt(hay: ByteArray, hayLen: Int, offset: Int, needle: ByteArray): Boolean {
+            if (offset + needle.size > hayLen) return false
             for (i in needle.indices) {
                 if (hay[offset + i] != needle[i]) return false
             }
@@ -192,48 +210,56 @@ object BleProtocol {
     }
 
     /**
-     * Stateful streaming parser that handles fragmented or concatenated BLE notifications
-     * and resynchronises on a valid CRC-16/ARC.
+     * Low-allocation streaming parser that handles fragmented or concatenated BLE notifications
+     * and resynchronises on a valid CRC-16/ARC. Uses a reusable backing buffer plus a zero-copy
+     * fast path when the buffer is empty.
      */
     class FrameParser {
-        private var buf = ByteArray(0)
+        private val buf = ByteArray(MAX_BUFFER_LEN)
+        private var bufLen = 0
         private var lastFeedMs = 0L
 
         @Synchronized
         fun reset() {
-            buf = ByteArray(0)
+            bufLen = 0
             lastFeedMs = 0L
         }
 
         @Synchronized
         fun feed(chunk: ByteArray, nowMs: Long = System.currentTimeMillis()): List<ByteArray> {
             if (chunk.isEmpty()) return emptyList()
-            if (buf.isNotEmpty() && lastFeedMs > 0L && nowMs - lastFeedMs > IDLE_RESET_MS) {
-                buf = ByteArray(0)
+            if (bufLen > 0 && lastFeedMs > 0L && nowMs - lastFeedMs > IDLE_RESET_MS) {
+                bufLen = 0
             }
             lastFeedMs = nowMs
 
-            buf = concat(buf, chunk)
-            if (buf.size > MAX_BUFFER_LEN) {
-                buf = buf.copyOfRange(buf.size - MAX_BUFFER_LEN, buf.size)
+            val data: ByteArray
+            val totalLen: Int
+            if (bufLen == 0) {
+                data = chunk
+                totalLen = chunk.size
+            } else {
+                totalLen = appendToFixedBuffer(buf, bufLen, chunk)
+                data = buf
             }
 
-            val frames = ArrayList<ByteArray>()
+            var frames: ArrayList<ByteArray>? = null
             var pos = 0
-            while (pos + 2 <= buf.size) {
-                val b0 = buf[pos].toInt() and 0xFF
-                val b1 = buf[pos + 1].toInt() and 0xFF
+            while (pos + 2 <= totalLen) {
+                val b0 = data[pos].toInt() and 0xFF
+                val b1 = data[pos + 1].toInt() and 0xFF
 
                 // Case 1: short frame prefix [L, L] (1..255 bytes)
                 if (b0 == b1 && b0 > 0) {
                     val bodyLen = b0
-                    val totalLen = 2 + bodyLen + 2
-                    if (pos + totalLen > buf.size) break
-                    val expected = be16(buf, pos + 2 + bodyLen)
-                    val actual = crc16Arc(buf, pos + 2, bodyLen)
+                    val frameLen = 2 + bodyLen + 2
+                    if (pos + frameLen > totalLen) break
+                    val expected = be16(data, pos + 2 + bodyLen)
+                    val actual = crc16Arc(data, pos + 2, bodyLen)
                     if (actual == expected) {
-                        frames.add(buf.copyOfRange(pos + 2, pos + 2 + bodyLen))
-                        pos += totalLen
+                        if (frames == null) frames = ArrayList(2)
+                        frames.add(data.copyOfRange(pos + 2, pos + 2 + bodyLen))
+                        pos += frameLen
                         continue
                     }
                     pos += 1
@@ -241,17 +267,18 @@ object BleProtocol {
                 }
 
                 // Case 2: extended frame prefix [Lhi, Llo, crcHi, crcLo] (256..MAX_BODY_LEN)
-                if (pos + 4 <= buf.size) {
+                if (pos + 4 <= totalLen) {
                     val extLen = (b0 shl 8) or b1
-                    val headerCrc = be16(buf, pos + 2)
-                    if (extLen in 256..MAX_BODY_LEN && crc16Arc(buf, pos, 2) == headerCrc) {
-                        val totalLen = 4 + extLen + 2
-                        if (pos + totalLen > buf.size) break
-                        val expected = be16(buf, pos + 4 + extLen)
-                        val actual = crc16Arc(buf, pos + 4, extLen)
+                    val headerCrc = be16(data, pos + 2)
+                    if (extLen in 256..MAX_BODY_LEN && crc16Arc(data, pos, 2) == headerCrc) {
+                        val frameLen = 4 + extLen + 2
+                        if (pos + frameLen > totalLen) break
+                        val expected = be16(data, pos + 4 + extLen)
+                        val actual = crc16Arc(data, pos + 4, extLen)
                         if (actual == expected) {
-                            frames.add(buf.copyOfRange(pos + 4, pos + 4 + extLen))
-                            pos += totalLen
+                            if (frames == null) frames = ArrayList(2)
+                            frames.add(data.copyOfRange(pos + 4, pos + 4 + extLen))
+                            pos += frameLen
                             continue
                         }
                     }
@@ -264,21 +291,38 @@ object BleProtocol {
                 pos += 1
             }
 
-            if (pos > 0) {
-                buf = if (pos >= buf.size) ByteArray(0) else buf.copyOfRange(pos, buf.size)
+            val remaining = totalLen - pos
+            if (remaining > 0) {
+                val copyLen = remaining.coerceAtMost(buf.size)
+                val copyStart = totalLen - copyLen
+                System.arraycopy(data, copyStart, buf, 0, copyLen)
+                bufLen = copyLen
+            } else {
+                bufLen = 0
             }
-            return frames
+            return frames ?: emptyList()
         }
 
         private fun be16(data: ByteArray, offset: Int): Int =
             ((data[offset].toInt() and 0xFF) shl 8) or (data[offset + 1].toInt() and 0xFF)
     }
 
-    private fun concat(a: ByteArray, b: ByteArray): ByteArray {
-        if (a.isEmpty()) return b.copyOf()
-        val out = ByteArray(a.size + b.size)
-        System.arraycopy(a, 0, out, 0, a.size)
-        System.arraycopy(b, 0, out, a.size, b.size)
-        return out
+    /** Appends [chunk] to fixed buffer [dst] (dropping oldest bytes on overflow) and returns new length. */
+    private fun appendToFixedBuffer(dst: ByteArray, curLen: Int, chunk: ByteArray): Int {
+        val cap = dst.size
+        if (chunk.size >= cap) {
+            System.arraycopy(chunk, chunk.size - cap, dst, 0, cap)
+            return cap
+        }
+        val overflow = (curLen + chunk.size) - cap
+        val writeAt = if (overflow > 0) {
+            val keep = curLen - overflow
+            System.arraycopy(dst, overflow, dst, 0, keep)
+            keep
+        } else {
+            curLen
+        }
+        System.arraycopy(chunk, 0, dst, writeAt, chunk.size)
+        return writeAt + chunk.size
     }
 }
