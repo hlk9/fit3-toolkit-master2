@@ -74,7 +74,7 @@ jobs:
         with:
           packages: 'platforms;android-35 build-tools;35.0.0'
 
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v6
 
       - name: Test and build debug APK
         working-directory: android-koreader
