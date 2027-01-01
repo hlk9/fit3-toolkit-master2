@@ -1,0 +1,479 @@
+package dev.fit3.koreader
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.bluetooth.BluetoothManager
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+private data class BondedDeviceItem(val name: String, val address: String)
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContent {
+            MaterialTheme(colorScheme = darkColorScheme()) {
+                KoReaderBridgeApp()
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun KoReaderBridgeApp() {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val ui by BridgeState.state.collectAsState()
+
+    val initialCfg = remember { AppPrefs.load(context) }
+    var host by remember { mutableStateOf(initialCfg.host) }
+    var portText by remember { mutableStateOf(initialCfg.port.toString()) }
+    var nextPath by remember { mutableStateOf(initialCfg.nextPath) }
+    var prevPath by remember { mutableStateOf(initialCfg.prevPath) }
+    var showAdvanced by remember { mutableStateOf(false) }
+    var saveMessage by remember { mutableStateOf<String?>(null) }
+
+    var selectedAddress by remember { mutableStateOf(initialCfg.deviceAddress) }
+    var selectedName by remember { mutableStateOf(initialCfg.deviceName) }
+    var showDevicePicker by remember { mutableStateOf(false) }
+    var bondedDevices by remember { mutableStateOf<List<BondedDeviceItem>>(emptyList()) }
+    var pendingStart by remember { mutableStateOf(false) }
+    var permissionError by remember { mutableStateOf<String?>(null) }
+
+    fun hasBlePermission(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) ==
+                PackageManager.PERMISSION_GRANTED
+        } else {
+            true
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    fun loadBondedDevices(): List<BondedDeviceItem> {
+        if (!hasBlePermission()) return emptyList()
+        val adapter = context.getSystemService(BluetoothManager::class.java)?.adapter ?: return emptyList()
+        val list = try {
+            adapter.bondedDevices.orEmpty().map { d ->
+                BondedDeviceItem(name = d.name?.ifBlank { "Thiết bị không tên" } ?: "Thiết bị không tên", address = d.address)
+            }
+        } catch (_: SecurityException) {
+            emptyList()
+        }
+        // Sort likely Fit3 devices to the top.
+        return list.sortedWith(
+            compareByDescending<BondedDeviceItem> {
+                it.name.contains("Fit3", ignoreCase = true) || it.name.contains("R390", ignoreCase = true)
+            }.thenBy { it.name.lowercase() }
+        )
+    }
+
+    fun startServiceIfReady() {
+        if (selectedAddress.isBlank()) {
+            bondedDevices = loadBondedDevices()
+            showDevicePicker = true
+            return
+        }
+        KoReaderBridgeService.start(context, selectedAddress)
+    }
+
+    val permLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        val btOk = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            grants[Manifest.permission.BLUETOOTH_CONNECT] == true
+        } else {
+            true
+        }
+        if (btOk) {
+            permissionError = null
+            bondedDevices = loadBondedDevices()
+            if (pendingStart) {
+                pendingStart = false
+                startServiceIfReady()
+            } else {
+                showDevicePicker = true
+            }
+        } else {
+            pendingStart = false
+            permissionError = "Cần cấp quyền Bluetooth để kết nối Galaxy Fit3."
+        }
+    }
+
+    fun requestRequiredPermissions(startAfter: Boolean) {
+        val needed = buildList {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !hasBlePermission()) {
+                add(Manifest.permission.BLUETOOTH_CONNECT)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
+                PackageManager.PERMISSION_GRANTED
+            ) {
+                add(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+        if (needed.isEmpty()) {
+            permissionError = null
+            if (startAfter) startServiceIfReady() else {
+                bondedDevices = loadBondedDevices()
+                showDevicePicker = true
+            }
+        } else {
+            pendingStart = startAfter
+            permLauncher.launch(needed.toTypedArray())
+        }
+    }
+
+    fun saveServerConfig(): KoReaderConfig? {
+        val cleanHost = KoReaderConfig.normalizeHost(host)
+        val parsedPort = portText.trim().toIntOrNull()
+        if (cleanHost.isBlank()) {
+            saveMessage = "Vui lòng nhập IP hoặc hostname."
+            return null
+        }
+        if (parsedPort == null || parsedPort !in 1..65535) {
+            saveMessage = "Cổng phải nằm trong khoảng 1..65535."
+            return null
+        }
+        host = cleanHost
+        portText = parsedPort.toString()
+        AppPrefs.saveServer(context, cleanHost, parsedPort, nextPath, prevPath)
+        val saved = AppPrefs.load(context)
+        nextPath = saved.nextPath
+        prevPath = saved.prevPath
+        saveMessage = "Đã lưu: http://${saved.host}:${saved.port}"
+        BridgeState.log("Đã lưu KOReader server: ${saved.host}:${saved.port}")
+        return saved
+    }
+
+    fun testHttp(isNext: Boolean) {
+        val cfg = saveServerConfig() ?: return
+        val url = if (isNext) cfg.nextUrl() else cfg.prevUrl()
+        val label = if (isNext) "Trang sau (+1)" else "Trang trước (-1)"
+        scope.launch {
+            val res = withContext(Dispatchers.IO) { KoReaderClient.sendGet(url) }
+            BridgeState.recordHttp(res)
+            BridgeState.log("[Test] $label → ${res.message} ($url)")
+        }
+    }
+
+    val previewPort = portText.trim().toIntOrNull() ?: KoReaderConfig.DEFAULT_PORT
+    val previewCfg = KoReaderConfig(
+        host = host.ifBlank { KoReaderConfig.DEFAULT_HOST },
+        port = previewPort,
+        nextPath = nextPath.ifBlank { KoReaderConfig.DEFAULT_NEXT_PATH },
+        prevPath = prevPath.ifBlank { KoReaderConfig.DEFAULT_PREV_PATH },
+    )
+
+    Scaffold(
+        topBar = {
+            TopAppBar(title = { Text("Fit3 KOReader Bridge") })
+        }
+    ) { padding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            // Card 1: Fit3 BLE connection
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            modifier = Modifier
+                                .size(10.dp)
+                                .clip(CircleShape)
+                                .background(if (ui.bleConnected) Color(0xFF4CAF50) else Color(0xFFFF9800))
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = "Kết nối Galaxy Fit3",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                    Text("Trạng thái: ${ui.bleStatus}", style = MaterialTheme.typography.bodyMedium)
+                    Text(
+                        text = if (selectedAddress.isBlank()) "Thiết bị: chưa chọn"
+                        else "Thiết bị: ${selectedName.ifBlank { "Fit3" }} ($selectedAddress)",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    if (permissionError != null) {
+                        Text(permissionError!!, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = { requestRequiredPermissions(startAfter = false) },
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("Chọn Fit3")
+                        }
+                        if (ui.serviceRunning) {
+                            Button(
+                                onClick = { KoReaderBridgeService.stop(context) },
+                                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text("Dừng")
+                            }
+                        } else {
+                            Button(
+                                onClick = { requestRequiredPermissions(startAfter = true) },
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text("Bắt đầu")
+                            }
+                        }
+                    }
+
+                    if (showDevicePicker) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 4.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Text("Thiết bị đã ghép nối:", style = MaterialTheme.typography.labelLarge)
+                            if (bondedDevices.isEmpty()) {
+                                Text(
+                                    "Không thấy thiết bị nào. Hãy ghép nối Fit3 qua Galaxy Wearable trước.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            } else {
+                                bondedDevices.forEach { d ->
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable {
+                                                selectedAddress = d.address
+                                                selectedName = d.name
+                                                AppPrefs.saveDevice(context, d.address, d.name)
+                                                showDevicePicker = false
+                                                BridgeState.log("Đã chọn: ${d.name} (${d.address})")
+                                            }
+                                            .padding(vertical = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        RadioButton(
+                                            selected = d.address == selectedAddress,
+                                            onClick = {
+                                                selectedAddress = d.address
+                                                selectedName = d.name
+                                                AppPrefs.saveDevice(context, d.address, d.name)
+                                                showDevicePicker = false
+                                                BridgeState.log("Đã chọn: ${d.name} (${d.address})")
+                                            }
+                                        )
+                                        Column {
+                                            Text(d.name, style = MaterialTheme.typography.bodyMedium)
+                                            Text(d.address, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
+                                        }
+                                    }
+                                }
+                            }
+                            TextButton(onClick = { showDevicePicker = false }) { Text("Đóng") }
+                        }
+                    }
+                }
+            }
+
+            // Card 2: KOReader HTTP Settings
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Cài đặt KOReader HTTP",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = host,
+                            onValueChange = { host = it; saveMessage = null },
+                            label = { Text("IP / Host") },
+                            placeholder = { Text("192.168.0.114") },
+                            singleLine = true,
+                            modifier = Modifier.weight(2f),
+                        )
+                        OutlinedTextField(
+                            value = portText,
+                            onValueChange = { portText = it.filter(Char::isDigit).take(5); saveMessage = null },
+                            label = { Text("Cổng") },
+                            placeholder = { Text("8080") },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+
+                    TextButton(onClick = { showAdvanced = !showAdvanced }) {
+                        Text(if (showAdvanced) "Ẩn đường dẫn API" else "Tùy chỉnh đường dẫn API")
+                    }
+                    if (showAdvanced) {
+                        OutlinedTextField(
+                            value = nextPath,
+                            onValueChange = { nextPath = it; saveMessage = null },
+                            label = { Text("Path lật trang (+1)") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        OutlinedTextField(
+                            value = prevPath,
+                            onValueChange = { prevPath = it; saveMessage = null },
+                            label = { Text("Path lùi trang (-1)") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+
+                    Text(
+                        text = "Next: ${previewCfg.nextUrl()}\nPrev: ${previewCfg.prevUrl()}",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Button(onClick = { saveServerConfig() }) { Text("Lưu cài đặt") }
+                        if (saveMessage != null) {
+                            Text(
+                                text = saveMessage!!,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Card 3: Manual test & stats
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Kiểm tra nhanh",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = { testHttp(isNext = false) },
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("← Lùi (-1)")
+                        }
+                        Button(
+                            onClick = { testHttp(isNext = true) },
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("Tiếp (+1) →")
+                        }
+                    }
+                    Text(
+                        text = "Lệnh gần nhất: ${ui.lastCommand}   |   HTTP: ${ui.lastHttpResult}\nThành công: ${ui.okCount}   |   Lỗi: ${ui.failCount}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+
+            // Card 4: Logs
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "Nhật ký",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        TextButton(onClick = { BridgeState.clearLogs() }) { Text("Xóa") }
+                    }
+                    if (ui.logs.isEmpty()) {
+                        Text("Chưa có sự kiện nào.", style = MaterialTheme.typography.bodySmall)
+                    } else {
+                        ui.logs.take(15).forEach { line ->
+                            Text(
+                                text = line,
+                                style = MaterialTheme.typography.bodySmall,
+                                fontFamily = FontFamily.Monospace,
+                            )
+                        }
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(12.dp))
+        }
+    }
+}

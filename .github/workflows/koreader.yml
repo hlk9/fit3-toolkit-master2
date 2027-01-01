@@ -1,0 +1,95 @@
+name: Build KOReader (f3x + APK)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+    paths:
+      - 'android-koreader/**'
+      - 'src/watch/apps/koreader.c'
+      - 'src/watch/ui.h'
+      - 'src/watch/gen.py'
+      - 'src/assets/mkicon.py'
+      - 'src/f3x/**'
+      - '.github/workflows/koreader.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: koreader-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-f3x:
+    name: Build koreader.f3x
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Install Python deps
+        run: pip install numpy Pillow
+
+      - name: Install gcc-arm-none-eabi
+        timeout-minutes: 7
+        run: |
+          for attempt in 1 2; do
+            sudo timeout 100 apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update \
+              && sudo timeout 200 apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y gcc-arm-none-eabi && exit 0
+            echo "apt attempt $attempt failed"; sleep 5
+          done
+          exit 1
+
+      - name: Build and verify koreader.f3x
+        run: |
+          mkdir -p dist
+          python3 -I src/f3x/build_f3x.py src/watch/apps/koreader.c dist/koreader.f3x
+          python3 -I src/f3x/build_f3x.py --check dist/koreader.f3x
+          (cd dist && sha256sum koreader.f3x | tee koreader.f3x.sha256)
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: koreader-f3x
+          path: dist/*
+          retention-days: 30
+
+  build-android:
+    name: Build Android APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: android-actions/setup-android@v4
+        with:
+          packages: 'platforms;android-35 build-tools;35.0.0'
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Test and build debug APK
+        working-directory: android-koreader
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon testDebugUnitTest assembleDebug
+
+      - name: Stage APK
+        run: |
+          mkdir -p dist
+          cp android-koreader/app/build/outputs/apk/debug/app-debug.apk dist/fit3-koreader-debug.apk
+          (cd dist && sha256sum fit3-koreader-debug.apk | tee fit3-koreader-debug.apk.sha256)
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: fit3-koreader-apk
+          path: dist/*
+          retention-days: 30

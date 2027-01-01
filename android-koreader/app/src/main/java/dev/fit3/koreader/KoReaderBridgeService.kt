@@ -1,0 +1,359 @@
+package dev.fit3.koreader
+
+import android.annotation.SuppressLint
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothGatt
+import android.bluetooth.BluetoothGattCallback
+import android.bluetooth.BluetoothGattCharacteristic
+import android.bluetooth.BluetoothGattDescriptor
+import android.bluetooth.BluetoothManager
+import android.bluetooth.BluetoothProfile
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import androidx.core.app.NotificationCompat
+import java.util.concurrent.Executors
+
+class KoReaderBridgeService : Service() {
+
+    private val handler = Handler(Looper.getMainLooper())
+    private val httpExecutor = Executors.newSingleThreadExecutor()
+    private val parser = BleProtocol.FrameParser()
+
+    private var gatt: BluetoothGatt? = null
+    private var targetAddress: String = ""
+    private var stopping = false
+    private var reconnectAttempt = 0
+
+    private val reconnectRunnable = Runnable {
+        if (!stopping && targetAddress.isNotBlank()) {
+            connectToWatch(targetAddress)
+        }
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        ensureChannel()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_STOP -> {
+                stopBridge()
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            ACTION_START, null -> {
+                val cfg = AppPrefs.load(this)
+                val addr = intent?.getStringExtra(EXTRA_ADDRESS)?.takeIf { it.isNotBlank() } ?: cfg.deviceAddress
+                if (addr.isBlank()) {
+                    BridgeState.log("Chưa chọn Galaxy Fit3")
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                stopping = false
+                targetAddress = addr
+                reconnectAttempt = 0
+                startAsForeground("Đang kết nối Fit3 ($addr)...")
+                BridgeState.setServiceRunning(true)
+                BridgeState.setBleStatus("Đang kết nối...", false)
+                BridgeState.log("Bắt đầu dịch vụ cho $addr")
+                connectToWatch(addr)
+            }
+        }
+        return START_STICKY
+    }
+
+    override fun onDestroy() {
+        stopBridge()
+        httpExecutor.shutdownNow()
+        super.onDestroy()
+    }
+
+    private fun stopBridge() {
+        stopping = true
+        handler.removeCallbacks(reconnectRunnable)
+        closeGatt()
+        parser.reset()
+        BridgeState.setServiceRunning(false)
+        BridgeState.setBleStatus("Đã dừng", false)
+        BridgeState.log("Đã dừng dịch vụ")
+    }
+
+    private fun startAsForeground(text: String) {
+        val notif = buildNotification(text)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+        } else {
+            startForeground(NOTIF_ID, notif)
+        }
+    }
+
+    private fun updateNotification(text: String) {
+        val nm = getSystemService(NotificationManager::class.java) ?: return
+        nm.notify(NOTIF_ID, buildNotification(text))
+    }
+
+    private fun buildNotification(text: String): Notification {
+        val openIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val stopIntent = PendingIntent.getService(
+            this,
+            1,
+            Intent(this, KoReaderBridgeService::class.java).apply { action = ACTION_STOP },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+            .setContentTitle("Fit3 KOReader")
+            .setContentText(text)
+            .setContentIntent(openIntent)
+            .setOngoing(true)
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Dừng", stopIntent)
+            .build()
+    }
+
+    private fun ensureChannel() {
+        val nm = getSystemService(NotificationManager::class.java) ?: return
+        val ch = NotificationChannel(CHANNEL_ID, "Kết nối Fit3 KOReader", NotificationManager.IMPORTANCE_LOW)
+        nm.createNotificationChannel(ch)
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun connectToWatch(address: String) {
+        closeGatt()
+        parser.reset()
+        val adapter: BluetoothAdapter? = getSystemService(BluetoothManager::class.java)?.adapter
+        if (adapter == null || !adapter.isEnabled) {
+            BridgeState.setBleStatus("Bluetooth đang tắt", false)
+            BridgeState.log("Bluetooth đang tắt")
+            scheduleReconnect()
+            return
+        }
+        try {
+            val device: BluetoothDevice = adapter.getRemoteDevice(address)
+            BridgeState.setBleStatus("Đang kết nối BLE...", false)
+            gatt = device.connectGatt(this, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+        } catch (e: SecurityException) {
+            BridgeState.setBleStatus("Thiếu quyền Bluetooth", false)
+            BridgeState.log("Lỗi quyền BLE: ${e.message}")
+            stopSelf()
+        } catch (e: IllegalArgumentException) {
+            BridgeState.setBleStatus("Địa chỉ MAC không hợp lệ", false)
+            BridgeState.log("Địa chỉ MAC sai: $address")
+            stopSelf()
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun closeGatt() {
+        val old = gatt
+        gatt = null
+        if (old != null) {
+            try {
+                old.disconnect()
+            } catch (_: Exception) {
+            }
+            try {
+                old.close()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun scheduleReconnect() {
+        if (stopping) return
+        val delaysMs = longArrayOf(2000L, 5000L, 10000L)
+        val delay = delaysMs[reconnectAttempt.coerceAtMost(delaysMs.lastIndex)]
+        reconnectAttempt++
+        BridgeState.log("Thử kết nối lại sau ${delay / 1000}s...")
+        handler.removeCallbacks(reconnectRunnable)
+        handler.postDelayed(reconnectRunnable, delay)
+    }
+
+    private val gattCallback = object : BluetoothGattCallback() {
+        @SuppressLint("MissingPermission")
+        override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
+            if (stopping) {
+                gatt.close()
+                return
+            }
+            if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
+                reconnectAttempt = 0
+                BridgeState.setBleStatus("Đã kết nối, đang tìm service...", false)
+                BridgeState.log("BLE đã kết nối (status=0), đang discoverServices")
+                updateNotification("Đã kết nối BLE, đang dò service...")
+                // Note: do NOT request MTU and do NOT write to the watch TX characteristic (docs/ble.md).
+                try {
+                    gatt.discoverServices()
+                } catch (e: SecurityException) {
+                    BridgeState.log("discoverServices lỗi quyền: ${e.message}")
+                }
+            } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                BridgeState.setBleStatus("Mất kết nối (status=$status)", false)
+                BridgeState.log("BLE ngắt kết nối (status=$status)")
+                updateNotification("Mất kết nối Fit3, đang thử lại...")
+                closeGatt()
+                scheduleReconnect()
+            } else if (status != BluetoothGatt.GATT_SUCCESS) {
+                BridgeState.setBleStatus("Lỗi kết nối ($status)", false)
+                BridgeState.log("BLE connection error status=$status state=$newState")
+                closeGatt()
+                scheduleReconnect()
+            }
+        }
+
+        @SuppressLint("MissingPermission")
+        override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
+            if (stopping) return
+            if (status != BluetoothGatt.GATT_SUCCESS) {
+                BridgeState.setBleStatus("Lỗi dò service ($status)", false)
+                BridgeState.log("onServicesDiscovered lỗi status=$status")
+                closeGatt()
+                scheduleReconnect()
+                return
+            }
+            val service = gatt.getService(BleProtocol.SERVICE_UUID)
+            val notifyChar = service?.getCharacteristic(BleProtocol.NOTIFY_CHAR_UUID)
+            if (service == null || notifyChar == null) {
+                BridgeState.setBleStatus("Không thấy service Fit3 (0x1A1A)", false)
+                BridgeState.log("Không tìm thấy service 0x1A1A hoặc notify characteristic")
+                closeGatt()
+                scheduleReconnect()
+                return
+            }
+            try {
+                val ok = gatt.setCharacteristicNotification(notifyChar, true)
+                val cccd = notifyChar.getDescriptor(BleProtocol.CCCD_UUID)
+                if (!ok || cccd == null) {
+                    BridgeState.setBleStatus("Không bật được notify", false)
+                    BridgeState.log("setCharacteristicNotification=$ok, cccd=${cccd != null}")
+                    closeGatt()
+                    scheduleReconnect()
+                    return
+                }
+                enableCccd(gatt, cccd)
+            } catch (e: SecurityException) {
+                BridgeState.log("Lỗi quyền khi đăng ký notify: ${e.message}")
+            }
+        }
+
+        override fun onDescriptorWrite(gatt: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
+            if (descriptor.uuid != BleProtocol.CCCD_UUID) return
+            if (status == BluetoothGatt.GATT_SUCCESS) {
+                BridgeState.setBleStatus("Đang lắng nghe Fit3", true)
+                BridgeState.log("Đã bật notify (read-only) thành công")
+                updateNotification("Đang lắng nghe lệnh từ Fit3")
+            } else {
+                BridgeState.setBleStatus("Lỗi bật notify ($status)", false)
+                BridgeState.log("onDescriptorWrite lỗi status=$status")
+                scheduleReconnect()
+            }
+        }
+
+        @Deprecated("Deprecated in Java")
+        override fun onCharacteristicChanged(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) return
+            if (characteristic.uuid != BleProtocol.NOTIFY_CHAR_UUID) return
+            @Suppress("DEPRECATION")
+            val value = characteristic.value ?: return
+            handleNotifyBytes(value)
+        }
+
+        override fun onCharacteristicChanged(
+            gatt: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic,
+            value: ByteArray,
+        ) {
+            if (characteristic.uuid != BleProtocol.NOTIFY_CHAR_UUID) return
+            handleNotifyBytes(value)
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun enableCccd(gatt: BluetoothGatt, cccd: BluetoothGattDescriptor) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val res = gatt.writeDescriptor(cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
+            if (res != BluetoothGatt.GATT_SUCCESS) {
+                BridgeState.log("writeDescriptor(API33) trả về $res")
+                scheduleReconnect()
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+            @Suppress("DEPRECATION")
+            val ok = gatt.writeDescriptor(cccd)
+            if (!ok) {
+                BridgeState.log("writeDescriptor trả về false")
+                scheduleReconnect()
+            }
+        }
+    }
+
+    private fun handleNotifyBytes(chunk: ByteArray) {
+        val frames = parser.feed(chunk)
+        for (body in frames) {
+            val cmd = BleProtocol.extractReplyCommand(body) ?: continue
+            BridgeState.recordCommand(cmd)
+            when (cmd) {
+                BleProtocol.CMD_NEXT -> dispatchPageTurn(isNext = true, source = "Fit3")
+                BleProtocol.CMD_PREV -> dispatchPageTurn(isNext = false, source = "Fit3")
+                else -> BridgeState.log("Lệnh lạ từ Fit3: $cmd")
+            }
+        }
+    }
+
+    private fun dispatchPageTurn(isNext: Boolean, source: String) {
+        val cfg = AppPrefs.load(this)
+        val url = if (isNext) cfg.nextUrl() else cfg.prevUrl()
+        val label = if (isNext) "Trang sau (+1)" else "Trang trước (-1)"
+        httpExecutor.execute {
+            val res = KoReaderClient.sendGet(url)
+            BridgeState.recordHttp(res)
+            BridgeState.log("[$source] $label → ${res.message} ($url)")
+        }
+    }
+
+    companion object {
+        private const val CHANNEL_ID = "fit3_koreader_channel"
+        private const val NOTIF_ID = 1001
+        const val ACTION_START = "dev.fit3.koreader.START"
+        const val ACTION_STOP = "dev.fit3.koreader.STOP"
+        const val EXTRA_ADDRESS = "address"
+
+        fun start(context: Context, address: String) {
+            val intent = Intent(context, KoReaderBridgeService::class.java).apply {
+                action = ACTION_START
+                putExtra(EXTRA_ADDRESS, address)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
+        }
+
+        fun stop(context: Context) {
+            val intent = Intent(context, KoReaderBridgeService::class.java).apply {
+                action = ACTION_STOP
+            }
+            context.startService(intent)
+        }
+    }
+}
