@@ -23,6 +23,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import java.util.concurrent.Executors
@@ -47,6 +48,7 @@ class KoReaderBridgeService : Service() {
     private var targetAddress: String = ""
     private var reconnectAttempt = 0
     private var receiverRegistered = false
+    private var wakeLock: PowerManager.WakeLock? = null
 
     private val reconnectRunnable = Runnable {
         if (!stopping && targetAddress.isNotBlank()) {
@@ -86,6 +88,10 @@ class KoReaderBridgeService : Service() {
         super.onCreate()
         ensureChannel()
         registerBtStateReceiver()
+        val pm = getSystemService(PowerManager::class.java)
+        wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "fit3koreader:cmd")?.apply {
+            setReferenceCounted(false)
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -121,8 +127,24 @@ class KoReaderBridgeService : Service() {
     override fun onDestroy() {
         unregisterBtStateReceiver()
         stopBridge()
+        releaseWakeLock()
         httpExecutor.shutdownNow()
         super.onDestroy()
+    }
+
+    private fun acquireWakeLock(timeoutMs: Long) {
+        try {
+            wakeLock?.acquire(timeoutMs)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun releaseWakeLock() {
+        try {
+            val wl = wakeLock
+            if (wl != null && wl.isHeld) wl.release()
+        } catch (_: Exception) {
+        }
     }
 
     private fun registerBtStateReceiver() {
@@ -472,52 +494,59 @@ class KoReaderBridgeService : Service() {
         }
         httpExecutor.execute {
             if (stopping) return@execute
-            val res = KoReaderClient.sendGet(url)
-            if (res.ok) {
-                autoScanMisses = 0
-            } else if (res.code == -1 && !stopping) {
-                val now = System.currentTimeMillis()
-                val cooldown = autoScanCooldownMs()
-                if (now - lastAutoScanMs >= cooldown && scanning.compareAndSet(false, true)) {
-                    lastAutoScanMs = now
-                    try {
-                        // Skip LAN scanning completely when there is no local Wi-Fi / hotspot subnet.
-                        if (KoReaderDiscovery.getLocalSubnets(this).isEmpty()) {
-                            autoScanMisses++
-                            BridgeState.log("Không có mạng Wi-Fi/Hotspot nội bộ — bỏ qua tự dò IP.")
-                        } else {
-                            BridgeState.log("Không tới được ${cfg.host}:${cfg.port}, đang tự dò IP mới...")
-                            val scan = KoReaderDiscovery.discover(
-                                context = this,
-                                port = cfg.port,
-                                excludeIp = cfg.host,
-                                stopAtFirstStrong = true,
-                                isCancelled = { stopping },
-                            )
-                            val match = scan.found.firstOrNull()
-                            if (match != null && !stopping) {
-                                autoScanMisses = 0
-                                AppPrefs.saveServer(this, match.ip, cfg.port, cfg.nextPath, cfg.prevPath, cfg.lightPath)
-                                BridgeState.setDiscoveredHost(match.ip)
-                                BridgeState.log("Tự tìm thấy KOReader: ${match.ip}:${cfg.port}")
-                                val updatedCfg = AppPrefs.load(this)
-                                val retryUrl = urlFor(updatedCfg, isLight, isNext)
-                                val retryRes = KoReaderClient.sendGet(retryUrl)
-                                BridgeState.recordHttp(retryRes)
-                                BridgeState.log("[$source-retry] $label → ${retryRes.message} ($retryUrl)")
-                                return@execute
-                            } else if (!stopping) {
+            // Hold a short timed wake lock only while dispatching this command so Doze cannot stall the HTTP call.
+            acquireWakeLock(COMMAND_WAKELOCK_MS)
+            try {
+                val res = KoReaderClient.sendGet(url)
+                if (res.ok) {
+                    autoScanMisses = 0
+                } else if (res.code == -1 && !stopping) {
+                    val now = System.currentTimeMillis()
+                    val cooldown = autoScanCooldownMs()
+                    if (now - lastAutoScanMs >= cooldown && scanning.compareAndSet(false, true)) {
+                        lastAutoScanMs = now
+                        try {
+                            // Skip LAN scanning completely when there is no local Wi-Fi / hotspot subnet.
+                            if (KoReaderDiscovery.getLocalSubnets(this).isEmpty()) {
                                 autoScanMisses++
-                                BridgeState.log(scan.error ?: "Không tìm thấy KOReader trên cổng ${cfg.port} (thử lại sau ${autoScanCooldownMs() / 1000}s)")
+                                BridgeState.log("Không có mạng Wi-Fi/Hotspot nội bộ — bỏ qua tự dò IP.")
+                            } else {
+                                acquireWakeLock(SCAN_WAKELOCK_MS)
+                                BridgeState.log("Không tới được ${cfg.host}:${cfg.port}, đang tự dò IP mới...")
+                                val scan = KoReaderDiscovery.discover(
+                                    context = this,
+                                    port = cfg.port,
+                                    excludeIp = cfg.host,
+                                    stopAtFirstStrong = true,
+                                    isCancelled = { stopping },
+                                )
+                                val match = scan.found.firstOrNull()
+                                if (match != null && !stopping) {
+                                    autoScanMisses = 0
+                                    AppPrefs.saveServer(this, match.ip, cfg.port, cfg.nextPath, cfg.prevPath, cfg.lightPath)
+                                    BridgeState.setDiscoveredHost(match.ip)
+                                    BridgeState.log("Tự tìm thấy KOReader: ${match.ip}:${cfg.port}")
+                                    val updatedCfg = AppPrefs.load(this)
+                                    val retryUrl = urlFor(updatedCfg, isLight, isNext)
+                                    val retryRes = KoReaderClient.sendGet(retryUrl)
+                                    BridgeState.recordHttp(retryRes)
+                                    BridgeState.log("[$source-retry] $label → ${retryRes.message} ($retryUrl)")
+                                    return@execute
+                                } else if (!stopping) {
+                                    autoScanMisses++
+                                    BridgeState.log(scan.error ?: "Không tìm thấy KOReader trên cổng ${cfg.port} (thử lại sau ${autoScanCooldownMs() / 1000}s)")
+                                }
                             }
+                        } finally {
+                            scanning.set(false)
                         }
-                    } finally {
-                        scanning.set(false)
                     }
                 }
+                BridgeState.recordHttp(res)
+                BridgeState.log("[$source] $label → ${res.message} ($url)")
+            } finally {
+                releaseWakeLock()
             }
-            BridgeState.recordHttp(res)
-            BridgeState.log("[$source] $label → ${res.message} ($url)")
         }
     }
 
@@ -531,6 +560,8 @@ class KoReaderBridgeService : Service() {
         private val RECONNECT_DELAYS_MS = longArrayOf(2_000L, 5_000L, 15_000L)
         private const val PASSIVE_AUTOCONNECT_AFTER = 3
         private const val PASSIVE_RETRY_DELAY_MS = 15_000L
+        private const val COMMAND_WAKELOCK_MS = 5_000L
+        private const val SCAN_WAKELOCK_MS = 15_000L
 
         private const val CHANNEL_ID = "fit3_koreader_channel"
         private const val NOTIF_ID = 1001

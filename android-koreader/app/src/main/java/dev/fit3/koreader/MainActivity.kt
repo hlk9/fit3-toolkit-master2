@@ -3,9 +3,13 @@ package dev.fit3.koreader
 import android.Manifest
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothManager
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -66,11 +70,42 @@ import kotlinx.coroutines.withContext
 private data class BondedDeviceItem(val name: String, val address: String)
 
 class MainActivity : ComponentActivity() {
+    private var batteryOptExempt by mutableStateOf(true)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        refreshBatteryOptState()
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
-                KoReaderBridgeApp()
+                KoReaderBridgeApp(
+                    batteryOptExempt = batteryOptExempt,
+                    onRequestBatteryOptExempt = { requestIgnoreBatteryOptimizations() },
+                )
+            }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        refreshBatteryOptState()
+    }
+
+    private fun refreshBatteryOptState() {
+        val pm = getSystemService(PowerManager::class.java)
+        batteryOptExempt = pm?.isIgnoringBatteryOptimizations(packageName) ?: true
+    }
+
+    @SuppressLint("BatteryLife")
+    private fun requestIgnoreBatteryOptimizations() {
+        try {
+            val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                data = Uri.parse("package:$packageName")
+            }
+            startActivity(intent)
+        } catch (_: Exception) {
+            try {
+                startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+            } catch (_: Exception) {
             }
         }
     }
@@ -78,7 +113,10 @@ class MainActivity : ComponentActivity() {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun KoReaderBridgeApp() {
+private fun KoReaderBridgeApp(
+    batteryOptExempt: Boolean,
+    onRequestBatteryOptExempt: () -> Unit,
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val ui by BridgeState.state.collectAsState()
@@ -339,6 +377,14 @@ private fun KoReaderBridgeApp() {
                     )
                     if (permissionError != null) {
                         Text(permissionError!!, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                    }
+                    if (!batteryOptExempt) {
+                        OutlinedButton(
+                            onClick = onRequestBatteryOptExempt,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("Cho phép chạy nền khi tắt màn hình")
+                        }
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedButton(
